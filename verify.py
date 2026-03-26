@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""Verify YubiKey GPG configuration against global git config."""
+"""Verify Token2 PIN+ Bio3 FIDO2 security key setup."""
 
 import re
 import subprocess
 import sys
 from typing import Optional
+
+try:
+    from fido2.hid import CtapHidDevice
+    from fido2.ctap2 import Ctap2, ClientPin
+
+    FIDO2_AVAILABLE = True
+except ImportError:
+    FIDO2_AVAILABLE = False
 
 
 RESET = "\033[0m"
@@ -40,251 +48,422 @@ def get_git_config(key: str) -> Optional[str]:
     return out.strip() if code == 0 and out.strip() else None
 
 
-def check_commit_signing() -> tuple:
-    """Return (signing_enabled, key_id)."""
-    sign = get_git_config("commit.gpgsign")
-    key_id = get_git_config("user.signingkey")
-    enabled = sign is not None and sign.lower() in ("true", "1", "yes")
-    return enabled, key_id
+def find_token2_device():
+    """Find a Token2 FIDO2 device. Returns (device, Ctap2) or (None, None)."""
+    if not FIDO2_AVAILABLE:
+        return None, None
+    for dev in CtapHidDevice.list_devices():
+        try:
+            ctap = Ctap2(dev)
+            info = ctap.info
+            # Token2 devices have "Token2" in their product name or known AAGUIDs
+            aaguid = info.aaguid.hex() if info.aaguid else ""
+            # Check descriptor for Token2 or accept any FIDO2 device with biometric
+            product = getattr(dev.descriptor, "product_string", "") or ""
+            if "token2" in product.lower() or "bio" in product.lower():
+                return dev, ctap
+            # If only one device is connected, use it (user explicitly ran this tool)
+            devices = list(CtapHidDevice.list_devices())
+            if len(devices) == 1:
+                return dev, ctap
+        except Exception:
+            continue
+    return None, None
 
 
-def get_card_status() -> tuple:
+def check_ctap_info(ctap: Ctap2) -> int:
+    """Check CTAP2 capabilities. Returns number of failures."""
+    failures = 0
+    info = ctap.info
+
+    # CTAP versions
+    versions = info.versions
+    print(f"  Versions      : {', '.join(versions)}")
+    if "FIDO_2_1" in versions or "FIDO_2_1_PRE" in versions:
+        print(ok("CTAP 2.1 supported"))
+    elif "FIDO_2_0" in versions:
+        print(ok("CTAP 2.0 supported"))
+    else:
+        print(fail("No FIDO2 support detected"))
+        failures += 1
+
+    # Extensions
+    extensions = info.extensions or []
+    print(f"  Extensions    : {', '.join(extensions) if extensions else 'none'}")
+    if "hmac-secret" in extensions:
+        print(ok("hmac-secret extension available"))
+    else:
+        print(warn("hmac-secret extension not available"))
+
+    if "credProtect" in extensions:
+        print(ok("credProtect extension available"))
+
+    # Options
+    options = info.options or {}
+    print(f"  Options       : {', '.join(f'{k}={v}' for k, v in options.items())}")
+
+    if options.get("rk"):
+        print(ok("Resident keys (discoverable credentials) supported"))
+    else:
+        print(fail("Resident keys not supported"))
+        failures += 1
+
+    if options.get("uv"):
+        print(ok("User verification (biometric) supported"))
+    else:
+        print(warn("User verification not reported as supported"))
+
+    if options.get("clientPin"):
+        print(ok("Client PIN supported"))
+
+    if options.get("bioEnroll") is not None:
+        print(ok("Biometric enrollment supported"))
+
+    if options.get("alwaysUv"):
+        print(ok("alwaysUv is enabled"))
+    else:
+        print(warn("alwaysUv is not enabled — user verification can be skipped by relying parties"))
+        print("  Fix: fido2-manage -uvs -device 0")
+
+    # Credential capacity
+    max_creds = info.max_creds_in_list
+    remaining = info.remaining_disc_creds
+    if max_creds:
+        print(f"  Max creds/list: {max_creds}")
+    if remaining is not None:
+        print(f"  Remaining slots: {remaining}")
+
+    return failures
+
+
+def check_pin_status(ctap: Ctap2) -> int:
+    """Check if a PIN is configured. Returns number of failures."""
+    options = ctap.info.options or {}
+    if options.get("clientPin"):
+        print(ok("PIN is set"))
+        try:
+            client_pin = ClientPin(ctap)
+            retries = client_pin.get_pin_retries()
+            print(f"  PIN retries remaining: {retries[0]}")
+        except Exception:
+            pass
+        return 0
+    else:
+        print(fail("PIN is not set — configure one for full FIDO2 functionality"))
+        print("  Set a PIN via your browser's security key settings or a FIDO2 management tool")
+        return 1
+
+
+def check_bio_enrollment(ctap: Ctap2) -> int:
+    """Check biometric enrollment status. Returns number of failures."""
+    options = ctap.info.options or {}
+
+    if options.get("bioEnroll") is None and "bioEnroll" not in options:
+        print(warn("Device does not report biometric enrollment capability"))
+        return 0
+
+    if not options.get("clientPin"):
+        print(warn("Cannot check biometric enrollment — PIN must be set first"))
+        return 1
+
+    # We can't enumerate fingerprints without a PIN token, but we can check
+    # if bioEnroll is true (fingerprints enrolled) or false (none enrolled)
+    bio_enrolled = options.get("bioEnroll")
+    if bio_enrolled is True:
+        print(ok("Biometric data is enrolled"))
+    elif bio_enrolled is False:
+        print(fail("No biometric data enrolled — enroll fingerprints for passwordless auth"))
+        print("  Enroll via your OS security key settings or Token2 management tool")
+        return 1
+    else:
+        print(warn("Biometric enrollment status unknown"))
+
+    # Check UV retries if available
+    try:
+        client_pin = ClientPin(ctap)
+        uv_retries = client_pin.get_uv_retries()
+        print(f"  UV (biometric) retries remaining: {uv_retries[0]}")
+    except Exception:
+        pass
+
+    return 0
+
+
+def get_gpg_card_status() -> tuple[dict[str, str], dict[str, str], str]:
+    """Get key IDs and UIF from GPG card. Returns (key_ids, uif_settings, raw_output)."""
     code, out, err = run(["gpg", "--card-status"])
-    return code, out + err
-
-
-def parse_card_key_ids(card_output: str) -> dict[str, str]:
-    """
-    Extract the fingerprints from card-status output and return the last 16 hex
-    chars (long key ID) for each slot: sign, encrypt, auth.
-    """
+    if code != 0:
+        return {}, {}, ""
     keys: dict[str, str] = {}
-    # Card-status prints fingerprints like:
-    #   Signature key ....: AABB CCDD ...
-    #   Encryption key....: ...
-    #   Authentication key: ...
-    # and also a "General key info" block with subkey fingerprints.
-    # We parse the three dedicated fingerprint lines.
     patterns = {
         "sign": r"Signature key\s*\.+:\s*([0-9A-F ]{40,})",
         "encrypt": r"Encryption key\s*\.+:\s*([0-9A-F ]{40,})",
         "auth": r"Authentication key\s*:\s*([0-9A-F ]{40,})",
     }
     for slot, pattern in patterns.items():
-        m = re.search(pattern, card_output, re.IGNORECASE)
+        m = re.search(pattern, out, re.IGNORECASE)
         if m:
             fp = m.group(1).replace(" ", "").upper()
-            if len(fp) >= 16:
-                keys[slot] = fp[-16:]  # long key ID
+            if len(fp) >= 16 and not all(c == "0" for c in fp):
+                keys[slot] = fp[-16:]
+    # Parse UIF setting line: "UIF setting ......: Sign=off Decrypt=off Auth=off"
+    uif: dict[str, str] = {}
+    uif_match = re.search(r"UIF setting\s*\.+:\s*(.*)", out)
+    if uif_match:
+        uif_line = uif_match.group(1)
+        for pair in uif_line.split():
+            if "=" in pair:
+                k, v = pair.split("=", 1)
+                uif[k.lower()] = v.lower()
+    return keys, uif, out
+
+
+def get_ssh_agent_keys() -> list[dict]:
+    """Get keys from ssh-agent. Returns list of {fingerprint, type, comment, line}."""
+    code, out, _ = run(["ssh-add", "-l"])
+    if code != 0 or not out.strip():
+        return []
+    keys = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        keys.append({
+            "bits": parts[0],
+            "fingerprint": parts[1],
+            "comment": " ".join(parts[2:-1]) if len(parts) > 3 else parts[2],
+            "type": parts[-1].strip("()") if parts else "",
+            "is_sk": "sk-" in line.lower(),
+            "line": line,
+        })
     return keys
 
 
-def normalize_key_id(key_id: str) -> str:
-    """Strip leading 0x and uppercase."""
-    return key_id.lstrip("0x").lstrip("0X").upper()
+def get_signing_key_fingerprint(signing_key: str) -> Optional[str]:
+    """Read an SSH public key file and return its fingerprint via ssh-keygen."""
+    path = signing_key
+    if path.startswith("~"):
+        home = subprocess.check_output(["sh", "-c", "echo $HOME"], text=True).strip()
+        path = path.replace("~", home, 1)
+    # If it's a literal key string (starts with "ssh-" or "sk-"), write to temp
+    if signing_key.startswith("ssh-") or signing_key.startswith("sk-") or signing_key.startswith("ecdsa-"):
+        code, out, _ = run(["sh", "-c", f"echo '{signing_key}' | ssh-keygen -l -f -"])
+        if code == 0 and out.strip():
+            return out.split()[1] if len(out.split()) >= 2 else None
+        return None
+    # It's a file path
+    code, out, _ = run(["ssh-keygen", "-l", "-f", path])
+    if code == 0 and out.strip():
+        return out.split()[1] if len(out.split()) >= 2 else None
+    return None
 
 
-def key_matches_card(git_key_id: str, card_key_ids: dict) -> tuple:
-    """Return (matched, slot_name)."""
-    normalized = normalize_key_id(git_key_id)
-    for slot, card_id in card_key_ids.items():
-        # card_id is 16 chars; git key may be 8 (short) or 16 (long) or 40 (fp)
-        if card_id.endswith(normalized) or normalized.endswith(card_id):
-            return True, slot
-    return False, ""
-
-
-def parse_touch_policy(card_output: str) -> dict[str, str]:
+def check_commit_signing_e2e() -> int:
     """
-    Parse touch policy from ykman openpgp info output.
-    Handles both formats:
-      - New: section header + "Touch policy: On/Off/Fixed/Cached"
-      - Old: "UIF for Signature: on/off"
-    Returns dict with keys 'sign', 'encrypt', 'auth'.
+    End-to-end check: discover keys on device, check git config,
+    verify the signing key is backed by the security key.
     """
-    touch: dict[str, str] = {}
+    failures = 0
 
-    # New ykman format: each key has a section followed by "Touch policy: X"
-    section_patterns = {
-        "sig": r"Signature key\s*:.*?Touch policy:\s*(\S+)",
-        "enc": r"(?:Decryption|Encryption) key\s*:.*?Touch policy:\s*(\S+)",
-        "aut": r"Authentication key\s*:.*?Touch policy:\s*(\S+)",
-    }
-    for slot, pattern in section_patterns.items():
-        m = re.search(pattern, card_output, re.IGNORECASE | re.DOTALL)
-        if m:
-            touch[slot] = m.group(1).lower()
+    # ── Discover what's available ───────────────────────────────────────────
+    print(header("5. Available signing keys"))
 
-    if touch:
-        return touch
+    # GPG card keys
+    card_keys, card_uif, _ = get_gpg_card_status()
+    if card_keys:
+        print(ok("OpenPGP card detected via gpg --card-status"))
+        for slot, kid in card_keys.items():
+            print(f"  {slot:10s}: {kid}")
+    else:
+        print(warn("No OpenPGP keys found on card (gpg --card-status)"))
 
-    # Fallback: old ykman format "UIF for Signature: off"
-    uif_patterns = {
-        "sig": r"UIF for Signature\s*:\s*(\S+)",
-        "enc": r"UIF for (?:Decryption|Encryption)\s*:\s*(\S+)",
-        "aut": r"UIF for Authentication\s*:\s*(\S+)",
-    }
-    for slot, pattern in uif_patterns.items():
-        m = re.search(pattern, card_output, re.IGNORECASE)
-        if m:
-            touch[slot] = m.group(1).lower()
+    # SSH agent keys
+    agent_keys = get_ssh_agent_keys()
+    sk_keys = [k for k in agent_keys if k["is_sk"]]
+    other_keys = [k for k in agent_keys if not k["is_sk"]]
 
-    return touch
+    if sk_keys:
+        print(ok(f"FIDO2 SSH key(s) in agent: {len(sk_keys)}"))
+        for k in sk_keys:
+            print(f"  {k['fingerprint']}  {k['comment']}  ({k['type']})")
+    elif other_keys:
+        print(ok(f"SSH key(s) in agent: {len(other_keys)} (none are FIDO2 sk type)"))
+        for k in other_keys:
+            print(f"  {k['fingerprint']}  {k['comment']}  ({k['type']})")
+    else:
+        code, _, _ = run(["ssh-add", "-l"])
+        if code == 2:
+            print(warn("SSH agent not running"))
+        else:
+            print(warn("No SSH keys loaded in agent"))
 
+    if not card_keys and not agent_keys:
+        print(fail("No signing keys found — neither on GPG card nor in SSH agent"))
+        print("  Option A (GPG): move GPG subkeys to card via gpg --edit-key <id> → keytocard")
+        print("  Option B (SSH): ssh-keygen -t ed25519-sk -O resident -O verify-required")
+        return 1
 
-def get_ykman_openpgp_info() -> tuple:
-    """Try ykman openpgp info for touch policy. Returns (available, output)."""
-    code, out, err = run(["ykman", "openpgp", "info"])
-    if code == 0:
-        return True, out
-    # Try older ykman syntax
-    code2, out2, err2 = run(["ykman", "openpgp", "touch"])
-    if code2 == 0:
-        return True, out2
-    return False, err + err2
+    # ── Check git config ────────────────────────────────────────────────────
+    print(header("6. Git commit signing config"))
 
+    sign_commits = get_git_config("commit.gpgsign")
+    if sign_commits and sign_commits.lower() in ("true", "1", "yes"):
+        print(ok("commit.gpgsign = true"))
+    else:
+        print(fail("commit.gpgsign is not enabled"))
+        print("  Fix: git config --global commit.gpgsign true")
+        failures += 1
 
-def touch_enforced(policy: str) -> bool:
-    return policy.lower() in ("on", "fixed", "cached", "cached-fixed")
+    signing_key = get_git_config("user.signingkey")
+    if not signing_key:
+        print(fail("user.signingkey is not set"))
+        if card_keys:
+            sign_id = card_keys.get("sign", list(card_keys.values())[0])
+            print(f"  Suggested: git config --global user.signingkey {sign_id}")
+        if sk_keys:
+            print("  Or for SSH: git config --global gpg.format ssh")
+            print("              git config --global user.signingkey ~/.ssh/id_ed25519_sk.pub")
+        return failures + 1
 
+    gpg_format = get_git_config("gpg.format")
+    print(ok(f"gpg.format = {gpg_format or 'openpgp (default)'}"))
+    print(ok(f"user.signingkey = {signing_key}"))
 
-def check_ssh_yubikey() -> tuple:
-    """
-    Return (status, keys) where status is one of:
-      'no_agent'  — ssh-agent is not reachable (SSH_AUTH_SOCK not set / agent dead)
-      'no_yubikey' — agent is running but no key with a cardno: comment is loaded
-      'found'     — at least one YubiKey-backed key is loaded
-    keys is a list of matching comment strings (only populated for 'found').
-    """
-    code, out, err = run(["ssh-add", "-l"])
-    if code == 2:
-        # exit 2 means the agent is not running / not reachable
-        return "no_agent", []
-    matching = []
-    for line in out.splitlines():
-        # Each line: <bits> <fingerprint> <comment> (<type>)
-        # We look for 'cardno:' anywhere in the comment field.
-        if "cardno:" in line.lower():
-            # Extract the comment (3rd field onward, before the trailing type)
-            parts = line.split()
-            if len(parts) >= 3:
-                comment = " ".join(parts[2:-1]) if len(parts) > 3 else parts[2]
-                matching.append(comment)
-    return ("found" if matching else "no_yubikey"), matching
+    # ── Cross-reference: does signing key match what's on the device? ──────
+    print(header("7. Signing key verification"))
+
+    if gpg_format == "ssh":
+        # SSH signing — check key is in agent and is sk type
+        key_fp = get_signing_key_fingerprint(signing_key)
+        if key_fp:
+            agent_match = [k for k in agent_keys if k["fingerprint"] == key_fp]
+            if agent_match:
+                k = agent_match[0]
+                print(ok(f"Signing key is loaded in SSH agent: {k['comment']}"))
+                if k["is_sk"]:
+                    print(ok("Key is FIDO2-backed (sk type) — hardware-bound"))
+                else:
+                    print(warn("Key is loaded but NOT FIDO2-backed (not sk type)"))
+            else:
+                print(fail("Signing key not found in SSH agent"))
+                print(f"  Key fingerprint: {key_fp}")
+                print("  Load it: ssh-add -K  (for resident keys)")
+                failures += 1
+        else:
+            print(warn(f"Could not read signing key to verify: {signing_key}"))
+    else:
+        # GPG signing — check key is on the card
+        normalized = signing_key.lstrip("0x").lstrip("0X").upper()
+        matched_slot = None
+        for slot, card_id in card_keys.items():
+            if card_id.endswith(normalized) or normalized.endswith(card_id):
+                matched_slot = slot
+                break
+        if matched_slot:
+            print(ok(f"Signing key matches card {matched_slot} slot — hardware-bound"))
+        elif card_keys:
+            print(fail("Signing key does NOT match any key on the card"))
+            print(f"  Git key : {signing_key}")
+            print(f"  Card keys: {', '.join(f'{s}={k}' for s, k in card_keys.items())}")
+            failures += 1
+        else:
+            # No card keys but GPG key exists — check if it's at least in keyring
+            code, out, _ = run(["gpg", "--list-keys", "--keyid-format", "long", signing_key])
+            if code == 0:
+                print(ok("Signing key found in GPG keyring"))
+                print(warn("Could not verify key is on hardware (card not readable)"))
+            else:
+                print(fail(f"Signing key {signing_key} not found in GPG keyring"))
+                failures += 1
+
+    # ── UIF (touch policy) for OpenPGP ────────────────────────────────────
+    if card_keys and card_uif:
+        print(header("8. OpenPGP touch policy (UIF)"))
+        uif_slots = {"sign": "Sign", "decrypt": "Decrypt", "auth": "Auth"}
+        all_on = True
+        for slot, label in uif_slots.items():
+            policy = card_uif.get(slot)
+            if policy is None:
+                print(warn(f"{label:10s}: not reported"))
+                all_on = False
+            elif policy in ("on", "fixed", "cached", "cached-fixed"):
+                print(ok(f"{label:10s}: touch required ({policy})"))
+            else:
+                print(fail(f"{label:10s}: touch NOT required ({policy})"))
+                print(f"  Fix: gpg --card-edit → admin → uif {list(uif_slots).index(slot) + 1} on")
+                all_on = False
+                failures += 1
+        if all_on:
+            print(ok("All operations require physical touch"))
+
+    # ── Test signature ─────────────────────────────────────────────────────
+    if signing_key and not failures:
+        print(header("9. Test signature"))
+        if gpg_format == "ssh":
+            print(warn("SSH test signature not implemented"))
+        else:
+            print("  Signing test data with GPG key — touch your key if prompted...")
+            result = subprocess.run(
+                ["gpg", "--local-user", signing_key, "--clearsign"],
+                input="verify-test", capture_output=True, text=True,
+            )
+            code, out, err = result.returncode, result.stdout, result.stderr
+            if code == 0:
+                print(ok("Test signature successful — full signing pipeline works"))
+            else:
+                err_msg = err.strip().split("\n")[-1] if err.strip() else "unknown error"
+                print(fail(f"Test signature failed: {err_msg}"))
+                failures += 1
+
+    return failures
 
 
 def main() -> int:
     exit_code = 0
 
-    print(header("=== YubiKey GPG Commit-Signing Verifier ==="))
+    print(header("=== Token2 PIN+ Bio3 FIDO2 Setup Verifier ==="))
 
-    # ── 1. Commit signing ────────────────────────────────────────────────────
-    print(header("1. Git commit signing"))
-    signing_on, git_key_id = check_commit_signing()
+    # ── 1. Device detection ─────────────────────────────────────────────────
+    print(header("1. Device detection"))
 
-    if signing_on:
-        print(ok("commit.gpgsign = true"))
+    if not FIDO2_AVAILABLE:
+        print(fail("python-fido2 library not installed"))
+        print("  Install: pip install fido2")
+        print("\nSkipping hardware checks, continuing with git/SSH checks...\n")
+        ctap = None
     else:
-        print(fail("commit.gpgsign is not enabled (set to 'true' in ~/.gitconfig)"))
-        exit_code = 1
-
-    if git_key_id:
-        print(ok(f"user.signingkey = {git_key_id}"))
-    else:
-        print(fail("user.signingkey is not set in ~/.gitconfig"))
-        exit_code = 1
-
-    if not signing_on or not git_key_id:
-        print("\nCannot continue without signing key configured.")
-        return exit_code
-
-    # ── 2. Card status ───────────────────────────────────────────────────────
-    print(header("2. YubiKey card status"))
-    card_code, card_output = get_card_status()
-
-    if card_code != 0:
-        print(fail("Could not read card status — is a YubiKey inserted?"))
-        print(f"  {card_output.strip()}")
-        return 1
-
-    print(ok("YubiKey detected via gpg --card-status"))
-
-    card_key_ids = parse_card_key_ids(card_output)
-    if not card_key_ids:
-        print(warn("Could not parse key fingerprints from card-status output"))
-    else:
-        slots = ", ".join(f"{s}={k}" for s, k in card_key_ids.items())
-        print(f"  Card key IDs  : {slots}")
-
-    # ── 3. Key match ─────────────────────────────────────────────────────────
-    print(header("3. GPG key / YubiKey match"))
-    matched, matched_slot = key_matches_card(git_key_id, card_key_ids)
-
-    if matched:
-        print(ok(f"Git signing key {git_key_id} matches YubiKey {matched_slot} slot"))
-    else:
-        print(fail(f"Git signing key {git_key_id} does NOT match any key on the YubiKey"))
-        print(f"  Card keys: {card_key_ids or 'none found'}")
-        exit_code = 1
-
-    # ── 4. Touch policy ──────────────────────────────────────────────────────
-    print(header("4. Touch (UIF) policy"))
-
-    ykman_ok, ykman_out = get_ykman_openpgp_info()
-
-    if not ykman_ok:
-        print(warn("ykman not available or failed — cannot check touch policy"))
-        print(f"  Install via: brew install ykman")
-        print(f"  {ykman_out.strip()}")
-    else:
-        touch = parse_touch_policy(ykman_out)
-        if not touch:
-            print(warn("Could not parse touch/UIF policy from ykman output"))
-            print(f"  Raw output:\n{ykman_out.strip()}")
-            exit_code = 1
+        dev, ctap = find_token2_device()
+        if ctap is None:
+            print(fail("No FIDO2 security key detected — is it plugged in?"))
+            print("\nSkipping hardware checks, continuing with git/SSH checks...\n")
         else:
-            slots_checked = {"sig": "Signing", "enc": "Encryption", "aut": "Authentication"}
-            for slot, label in slots_checked.items():
-                policy = touch.get(slot)
-                if policy is None:
-                    print(warn(f"{label:15s}: policy not found in ykman output"))
-                elif touch_enforced(policy):
-                    print(ok(f"{label:15s}: touch required  ({policy})"))
-                else:
-                    print(fail(f"{label:15s}: touch NOT required ({policy})"))
-                    print(f"    Fix: ykman openpgp keys set-touch {slot} on")
-                    exit_code = 1
+            product = getattr(dev.descriptor, "product_string", "FIDO2 device") or "FIDO2 device"
+            print(ok(f"Device found: {product}"))
 
-    # ── 5. SSH key via YubiKey ───────────────────────────────────────────────
-    print(header("5. SSH key loaded from YubiKey"))
-    ssh_status, ssh_keys = check_ssh_yubikey()
+    # ── 2. CTAP2 capabilities ───────────────────────────────────────────────
+    if ctap:
+        print(header("2. FIDO2/CTAP2 capabilities"))
+        exit_code += check_ctap_info(ctap)
 
-    if ssh_status == "found":
-        for k in ssh_keys:
-            print(ok(f"YubiKey SSH key loaded: {k}"))
-    elif ssh_status == "no_agent":
-        print(fail("SSH agent is not running or not reachable"))
-        print("  To use gpg-agent as your SSH agent:")
-        print("    1. Add to ~/.gnupg/gpg-agent.conf:  enable-ssh-support")
-        print("    2. Restart the agent:               gpgconf --kill gpg-agent && gpgconf --launch gpg-agent")
-        print("    3. Point SSH at the gpg-agent socket (add to ~/.zshrc / ~/.bashrc):")
-        print("         export SSH_AUTH_SOCK=$(gpgconf --list-dirs agent-ssh-socket)")
-        print("    4. Re-open your terminal (or source the file), then re-run this script.")
-        exit_code = 1
-    else:
-        print(warn("No YubiKey-backed SSH key found in ssh-agent (no cardno: comment)"))
-        print("  Ensure the YubiKey auth subkey is known to gpg-agent:")
-        print("    gpg --card-status   # imports the auth subkey stub if not yet present")
-        exit_code = 1
+        # ── 3. PIN status ───────────────────────────────────────────────────
+        print(header("3. PIN status"))
+        exit_code += check_pin_status(ctap)
 
-    # ── Summary ──────────────────────────────────────────────────────────────
+        # ── 4. Biometric enrollment ─────────────────────────────────────────
+        print(header("4. Biometric enrollment"))
+        exit_code += check_bio_enrollment(ctap)
+
+    # ── 5–7. Signing keys, git config, and verification ───────────────────
+    exit_code += check_commit_signing_e2e()
+
+    # ── Summary ─────────────────────────────────────────────────────────────
     print(header("Summary"))
     if exit_code == 0:
         print(ok("All checks passed"))
     else:
         print(fail("One or more checks failed — review output above"))
 
-    return exit_code
+    return min(exit_code, 1)
 
 
 if __name__ == "__main__":
